@@ -331,12 +331,17 @@ impl FeroxScan {
 
     /// small wrapper to inspect ScanType and ScanStatus to see if a Directory scan is running or
     /// in the queue to be run
+    ///
+    /// `Waiting` is queued work: the scan is waiting for a permit from the concurrent scan
+    /// limit and runs once one is free. Callers such as the `JoinTasks` handler rely on this to
+    /// avoid concluding that every scan is done while one is still queued.
     pub fn is_active(&self) -> bool {
         if let Ok(guard) = self.status.lock() {
             return matches!(
                 (self.scan_type, *guard),
                 (ScanType::Directory, ScanStatus::Running)
                     | (ScanType::Directory, ScanStatus::NotStarted)
+                    | (ScanType::Directory, ScanStatus::Waiting)
             );
         }
         false
@@ -370,6 +375,14 @@ impl FeroxScan {
     pub fn is_not_started(&self) -> bool {
         if let Ok(guard) = self.status.lock() {
             return matches!(*guard, ScanStatus::NotStarted);
+        }
+        false
+    }
+
+    /// small wrapper to inspect ScanStatus and see if it's Waiting
+    pub fn is_waiting(&self) -> bool {
+        if let Ok(guard) = self.status.lock() {
+            return matches!(*guard, ScanStatus::Waiting);
         }
         false
     }

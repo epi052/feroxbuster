@@ -760,7 +760,7 @@ impl FeroxScans {
                     return;
                 }
 
-                if queued.is_none() && scan.is_not_started() {
+                if queued.is_none() && (scan.is_not_started() || scan.is_waiting()) {
                     queued = Some(scan.clone());
                 }
             }

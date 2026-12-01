@@ -852,3 +852,84 @@ fn get_base_scan_by_url_finds_correct_scan_with_trailing_slash() {
         scan.id
     );
 }
+
+#[test]
+/// a directory scan is active while queued (NotStarted, Waiting) or Running, and stops being
+/// active once Complete or Cancelled; file scans are never active
+fn ferox_scan_is_active_for_queued_and_running_directory_scans() {
+    let handles = Arc::new(Handles::for_testing(None, None).0);
+
+    for (status, directory_active) in [
+        (ScanStatus::NotStarted, true),
+        (ScanStatus::Waiting, true),
+        (ScanStatus::Running, true),
+        (ScanStatus::Complete, false),
+        (ScanStatus::Cancelled, false),
+    ] {
+        for (scan_type, expected) in [
+            (ScanType::Directory, directory_active),
+            (ScanType::File, false),
+        ] {
+            let scan = FeroxScan::new(
+                "http://localhost",
+                scan_type,
+                ScanOrder::Latest,
+                0,
+                OutputLevel::Default,
+                None,
+                true,
+                handles.clone(),
+            );
+            scan.set_status(status).unwrap();
+
+            assert_eq!(scan.is_active(), expected, "{scan_type:?} scan, {status:?}");
+        }
+    }
+}
+
+#[test]
+/// a directory scan waiting on the concurrent scan limit keeps FeroxScans active
+fn ferox_scans_has_active_scans_while_a_scan_is_waiting() {
+    let handles = Arc::new(Handles::for_testing(None, None).0);
+    let scans = FeroxScans::new(OutputLevel::Default, 0);
+    let (_, scan) = scans.add_directory_scan("http://localhost", ScanOrder::Latest, handles);
+
+    scan.set_status(ScanStatus::Waiting).unwrap();
+    assert!(scans.has_active_scans());
+    assert_eq!(scans.get_active_scans().len(), 1);
+
+    scan.set_status(ScanStatus::Complete).unwrap();
+    assert!(!scans.has_active_scans());
+    assert!(scans.get_active_scans().is_empty());
+}
+
+#[test]
+/// with --limit-bars, make_visible surfaces a hidden scan that is waiting on the concurrent scan
+/// limit, and still prefers a hidden running scan over a queued one
+fn make_visible_surfaces_a_hidden_waiting_scan_after_a_running_one() {
+    let handles = Arc::new(Handles::for_testing(None, None).0);
+    let scans = FeroxScans::new(OutputLevel::Default, 1);
+    let hidden = |url: &str, status: ScanStatus| {
+        let scan = FeroxScan::new(
+            url,
+            ScanType::Directory,
+            ScanOrder::Latest,
+            0,
+            OutputLevel::Default,
+            None,
+            false,
+            handles.clone(),
+        );
+        scan.set_status(status).unwrap();
+        scans.insert(scan.clone());
+        scan
+    };
+    let waiting = hidden("http://localhost/waiting", ScanStatus::Waiting);
+    let running = hidden("http://localhost/running", ScanStatus::Running);
+
+    scans.make_visible();
+    assert!(running.visible() && !waiting.visible());
+
+    scans.make_visible();
+    assert!(waiting.visible());
+}

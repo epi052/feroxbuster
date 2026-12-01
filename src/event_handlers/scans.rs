@@ -488,3 +488,38 @@ impl ScanHandler {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan_manager::ScanStatus;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    /// JoinTasks must not report completion while a scan is still waiting on the concurrent
+    /// scan limit; it completes once that scan finishes
+    async fn join_tasks_waits_for_a_scan_waiting_on_the_scan_limit() {
+        let handles = Arc::new(Handles::for_testing(None, None).0);
+        let (_task, scan_handle) = ScanHandler::initialize(handles.clone());
+        handles.set_scan_handle(scan_handle);
+
+        let scans = handles.ferox_scans().unwrap();
+        let (_, scan) =
+            scans.add_directory_scan("http://localhost", ScanOrder::Initial, handles.clone());
+        scan.set_status(ScanStatus::Waiting).unwrap();
+
+        let (tx, mut rx) = oneshot::channel::<bool>();
+        handles.send_scan_command(Command::JoinTasks(tx)).unwrap();
+
+        // the JoinTasks handler polls every SLEEP_DURATION + 250ms; this covers several polls
+        let poll = Duration::from_millis(SLEEP_DURATION + 250);
+        assert!(
+            timeout(poll * 3, &mut rx).await.is_err(),
+            "JoinTasks reported completion while a scan was still waiting to start"
+        );
+
+        scan.set_status(ScanStatus::Complete).unwrap();
+        assert!(timeout(poll * 4, rx).await.unwrap().unwrap());
+    }
+}
