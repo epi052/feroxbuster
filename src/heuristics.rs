@@ -722,10 +722,6 @@ impl HeuristicTests {
         // The status code is handled here, since it's part of the response to catch cases
         // where we have something like a 403 and a 404
 
-        let mut size_sentry = true;
-        let mut word_sentry = true;
-        let mut line_sentry = true;
-
         // returned vec of boxed wildcard filters
         let mut wildcards = Vec::new();
 
@@ -753,6 +749,13 @@ impl HeuristicTests {
                 // not enough responses to make a determination
                 continue;
             }
+
+            // each status-code group is judged independently; a prior group that didn't
+            // match on a given dimension must not prevent a later, genuinely-matching
+            // group from being filtered on that same dimension
+            let mut size_sentry = true;
+            let mut word_sentry = true;
+            let mut line_sentry = true;
 
             let method = response_group[0].method();
             let status_code = response_group[0].status();
@@ -1103,5 +1106,84 @@ mod tests {
         let heuristics = HeuristicTests::new(Arc::new(handles.0));
         let dirlist_type = heuristics.detect_directory_listing(&parsed);
         assert!(dirlist_type.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    /// `examine_404_like_responses` groups responses by status code and, within each group,
+    /// uses `size_sentry`/`word_sentry`/`line_sentry` to decide which dimensions reliably
+    /// match across that group's responses. Those sentries are declared once, outside the
+    /// `for response_group in grouped_responses.values()` loop, so a status-code group whose
+    /// responses genuinely don't match on any dimension (correctly flipping the sentries to
+    /// false for itself) silently poisons the determination for every later group in the same
+    /// call, even one whose own responses match perfectly on every dimension. This is exactly
+    /// the mixed-403/404 scenario called out in `detect_404_like_responses`'s own doc comment.
+    async fn examine_404_like_responses_does_not_leak_sentries_across_status_groups() {
+        let srv = httpmock::MockServer::start();
+
+        // two 403 responses that differ in content length, word count, and line count; when
+        // this group is evaluated on its own, every sentry correctly ends up false for it
+        let mock_403_a = srv.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/403a");
+            then.status(403).body("short");
+        });
+        let mock_403_b = srv.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/403b");
+            then.status(403)
+                .body("a much longer body\nwith two lines and several words");
+        });
+
+        // two 404 responses that are byte-for-byte identical; this group should always
+        // produce a fully specified WildcardFilter (content_length + word_count + line_count
+        // all Some), regardless of what other status-code groups were processed first
+        let mock_404_a = srv.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/404a");
+            then.status(404).body("identical 404 page\nwith two lines");
+        });
+        let mock_404_b = srv.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/404b");
+            then.status(404).body("identical 404 page\nwith two lines");
+        });
+
+        let handles = Handles::for_testing(None, None);
+        let heuristics = HeuristicTests::new(Arc::new(handles.0));
+
+        let client = reqwest::Client::new();
+
+        let mut responses = Vec::new();
+        for path in ["/403a", "/403b", "/404a", "/404b"] {
+            let resp = client.get(srv.url(path)).send().await.unwrap();
+            let ferox_resp = FeroxResponse::from(
+                resp,
+                &srv.url(path),
+                "GET",
+                OutputLevel::Default,
+                usize::MAX,
+            )
+            .await;
+            responses.push(ferox_resp);
+        }
+
+        // examine_404_like_responses builds an internal HashMap keyed by status code, whose
+        // iteration order is randomized per call; run many trials so a 403-before-404
+        // ordering is virtually guaranteed to occur at least once if the bug is present
+        for _ in 0..30 {
+            let (wildcards, _) = heuristics
+                .examine_404_like_responses(&responses)
+                .expect("a determination should always be possible for the matching 404 group");
+
+            let status_404_filter = wildcards.iter().find(|w| w.status_code == 404).expect(
+                "the perfectly-matching 404 group must always produce a filter, regardless \
+                     of what other status-code groups were processed first",
+            );
+
+            assert!(status_404_filter.content_length.is_some());
+            assert!(status_404_filter.word_count.is_some());
+            assert!(status_404_filter.line_count.is_some());
+        }
+
+        assert_eq!(mock_403_a.hits(), 1);
+        assert_eq!(mock_403_b.hits(), 1);
+        assert_eq!(mock_404_a.hits(), 1);
+        assert_eq!(mock_404_b.hits(), 1);
     }
 }
