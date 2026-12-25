@@ -153,7 +153,7 @@ impl TermInputHandler {
                 // if the scan is already paused, we don't want this event poller fighting the user
                 // over stdin
                 sleep(Duration::from_millis(SLEEP_DURATION));
-            } else if event::poll(Duration::from_millis(SLEEP_DURATION)).unwrap_or(false) {
+            } else if poll_for_event() {
                 // It's guaranteed that the `read()` won't block when the `poll()`
                 // function returns `true`
 
@@ -174,5 +174,37 @@ impl TermInputHandler {
             }
         }
         log::trace!("exit: start_enter_handler");
+    }
+}
+
+/// Wait up to `SLEEP_DURATION` for a terminal event, returning `true` if one is available.
+///
+/// Without a terminal (stdin redirected from a file or pipe and no controlling tty),
+/// `event::poll` fails at once instead of waiting for the timeout. Sleep for the timeout
+/// in that case, so the enter handler's loop doesn't spin a core for the whole scan.
+fn poll_for_event() -> bool {
+    match event::poll(Duration::from_millis(SLEEP_DURATION)) {
+        Ok(available) => available,
+        Err(_) => {
+            sleep(Duration::from_millis(SLEEP_DURATION));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    /// poll_for_event should wait for the timeout even when there is no terminal to poll
+    fn poll_for_event_waits_without_terminal() {
+        let start = Instant::now();
+        let available = poll_for_event();
+
+        if !available {
+            assert!(start.elapsed() >= Duration::from_millis(SLEEP_DURATION));
+        }
     }
 }
