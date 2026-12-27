@@ -185,129 +185,98 @@ fn auto_bail_cancels_scan_with_429s() {
 }
 
 #[test]
-/// --auto-tune should slow a scan with spurious 429s
 fn auto_tune_slows_scan_with_429s() {
-    let srv = MockServer::start();
-    let (tmp_dir, file) = setup_tmp_directory(&["ignored".to_string()], "wordlist").unwrap();
-
-    let policy_words = read_to_string(Path::new("tests/policy-test-words.shuffled")).unwrap();
-
-    write(&file, policy_words).unwrap();
-
-    assert_eq!(file.metadata().unwrap().len(), 117720); // sanity check on wordlist size
-
-    let error_mock = srv.mock(|when, then| {
-        when.method(GET).path_matches(
-            Regex::new("/[a-zA-Z]{6}(error|status429|status403)[a-zA-Z]{6}").unwrap(),
-        );
-        then.status(200).body("other errors are still a 200");
-    });
-
-    let normal_reqs_mock = srv.mock(|when, then| {
-        when.method(GET)
-            .path_matches(Regex::new("/[a-zA-Z]{6}normal[a-zA-Z]{6}").unwrap());
-        then.status(429)
-            .body("these guys need to be 429 in order to trigger 30% threshold");
-    });
-
-    let start = Instant::now();
-
-    Command::new(cargo_bin!("feroxbuster"))
-        .arg("--url")
-        .arg(srv.url("/"))
-        .arg("--wordlist")
-        .arg(file.as_os_str())
-        .arg("--auto-tune")
-        .arg("--dont-filter")
-        .arg("--time-limit")
-        .arg("7s")
-        .arg("--threads")
-        .arg("4")
-        .assert()
-        .failure();
-
-    teardown_tmp_directory(tmp_dir);
-
-    let normal_hits = normal_reqs_mock.hits();
-    let error_hits = error_mock.hits();
-
-    println!("normal_reqs_mock.hits(): {}", normal_hits);
-    println!("error_mock.hits(): {}", error_hits);
-
-    assert!(normal_hits + error_hits > 25); // must have at least 50 reqs fly
-
-    println!("elapsed: {}", start.elapsed().as_millis());
-    // With auto-tune and 429s, the scan should be slowed down but may still process
-    // ~1800-2000 requests in 7 seconds. The key is that it hits the time limit.
-    assert!(
-        normal_hits < 3000,
-        "Should process fewer than 3000 requests due to rate limiting"
-    );
-    assert!(error_hits <= 180); // may or may not see all other error requests
-    assert!(start.elapsed().as_millis() >= 7000); // scan should hit time limit due to limiting
+    assert_auto_tune_slows_scan(429);
 }
 
 #[test]
-/// --auto-tune should slow a scan with spurious 403s
 fn auto_tune_slows_scan_with_403s() {
+    assert_auto_tune_slows_scan(403);
+}
+
+#[derive(Debug)]
+struct PolicySample {
+    calls: usize,
+    elapsed: Duration,
+    adjusted: bool,
+}
+
+fn measure_policy(status: u16, auto_tune: bool, words: &str) -> PolicySample {
     let srv = MockServer::start();
-    let (tmp_dir, file) = setup_tmp_directory(&["ignored".to_string()], "wordlist").unwrap();
-
-    let policy_words = read_to_string(Path::new("tests/policy-test-words.shuffled")).unwrap();
-
-    write(&file, policy_words).unwrap();
-
-    assert_eq!(file.metadata().unwrap().len(), 117720); // sanity check on wordlist size
-
-    let error_mock = srv.mock(|when, then| {
+    let (tmp_dir, file) = setup_tmp_directory(&[], "wordlist").unwrap();
+    write(&file, words).unwrap();
+    let log = tmp_dir.path().join("debug.log");
+    let state = tmp_dir.path().join("timeout.state");
+    let other = srv.mock(|when, then| {
         when.method(GET).path_matches(
             Regex::new("/[a-zA-Z]{6}(error|status429|status403)[a-zA-Z]{6}").unwrap(),
         );
         then.status(200).body("other errors are still a 200");
     });
-
-    let normal_reqs_mock = srv.mock(|when, then| {
+    let matching = srv.mock(|when, then| {
         when.method(GET)
             .path_matches(Regex::new("/[a-zA-Z]{6}normal[a-zA-Z]{6}").unwrap());
-        then.status(403)
-            .body("these guys need to be 403 in order to trigger 90% threshold");
+        then.status(status);
     });
 
-    let start = Instant::now();
-
-    Command::new(cargo_bin!("feroxbuster"))
+    let mut command = Command::new(cargo_bin!("feroxbuster"));
+    command
+        .current_dir(tmp_dir.path())
+        .env("STATE_FILENAME", &state)
+        .env("RUST_LOG", "info")
         .arg("--url")
         .arg(srv.url("/"))
         .arg("--wordlist")
-        .arg(file.as_os_str())
-        .arg("--auto-tune")
-        .arg("--dont-filter")
-        .arg("--time-limit")
-        .arg("7s")
-        .arg("--threads")
-        .arg("4")
-        .assert()
-        .failure();
-
-    teardown_tmp_directory(tmp_dir);
-
-    let normal_hits = normal_reqs_mock.hits();
-    let error_hits = error_mock.hits();
-
-    println!("normal_reqs_mock.hits(): {}", normal_hits);
-    println!("error_mock.hits(): {}", error_hits);
-
-    assert!(normal_hits + error_hits > 25); // must have at least 50 reqs fly
-
-    println!("elapsed: {}", start.elapsed().as_millis());
-    // With auto-tune and 403s, the scan should be slowed down but may still process
-    // ~1800-2000 requests in 7 seconds. The key is that it hits the time limit.
+        .arg(&file)
+        .arg("--debug-log")
+        .arg(&log)
+        .args(["--dont-filter", "--time-limit", "7s", "--threads", "4"]);
+    if auto_tune {
+        command.arg("--auto-tune");
+    }
+    let start = Instant::now();
+    let output = command.output().unwrap();
+    let elapsed = start.elapsed();
+    // The time limit uses the interrupt handler, which saves state and exits with 1.
+    let timed_out =
+        output.status.code() == Some(1) && elapsed >= Duration::from_secs(7) && state.is_file();
     assert!(
-        normal_hits < 3000,
-        "Should process fewer than 3000 requests due to rate limiting"
+        output.status.success() || timed_out,
+        "unexpected exit {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(error_hits <= 180); // may or may not see all other error requests
-    assert!(start.elapsed().as_millis() >= 7000); // scan should hit time limit due to limiting
+    let hits = matching.hits();
+    let other_hits = other.hits();
+    assert!(hits > 25, "expected progress on HTTP {status}, got {hits}");
+    assert!(other_hits <= 180);
+    let adjusted = read_to_string(log)
+        .unwrap()
+        .lines()
+        .any(|line| line.contains("auto-tune:") && line.contains("enforcing limit"));
+    PolicySample {
+        calls: hits + other_hits,
+        elapsed,
+        adjusted,
+    }
+}
+
+fn assert_auto_tune_slows_scan(status: u16) {
+    let words = read_to_string("tests/policy-test-words.shuffled").unwrap();
+    assert_eq!(words.lines().count(), 6180);
+    let baseline = measure_policy(status, false, &words);
+    let tuned = measure_policy(status, true, &words);
+    assert!(
+        !baseline.adjusted,
+        "unexpected HTTP {status} adjustment in baseline"
+    );
+    assert!(tuned.adjusted, "missing HTTP {status} auto-tune adjustment");
+    // Compare calls per unit time whether the fixture finishes or reaches its deadline.
+    assert!(
+        (tuned.calls as u128) * baseline.elapsed.as_nanos()
+            < (baseline.calls as u128) * tuned.elapsed.as_nanos(),
+        "expected lower HTTP {status} throughput with auto-tune: {baseline:?}, {tuned:?}"
+    );
 }
 
 #[test]
