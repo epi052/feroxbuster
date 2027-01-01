@@ -561,7 +561,9 @@ pub fn parse_request_file(config: &mut Configuration) -> Result<()> {
 
     if let Ok(mut url) = url {
         if let Some(host) = config.headers.get("Host") {
-            url.set_host(Some(host)).unwrap();
+            if let Err(e) = url.set_host(Some(host)) {
+                bail!("Invalid request: Invalid Host header {host:?}: {e}");
+            }
         }
 
         url.query_pairs().for_each(|(key, value)| {
@@ -1285,6 +1287,27 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(tmp.config.target_url, "http://example.com/srv");
+
+        tmp.cleanup();
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_raw_with_full_url_and_invalid_host_header() -> io::Result<()> {
+        let mut tmp: TempSetup = TempSetup::new();
+
+        write!(
+            tmp.file,
+            "GET http://localhost/srv HTTP/1.1\r\nHost: bad host\r\n\r\n"
+        )?;
+
+        let result = parse_request_file(&mut tmp.config);
+
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("Invalid request: Invalid Host header \"bad host\""));
 
         tmp.cleanup();
         Ok(())
